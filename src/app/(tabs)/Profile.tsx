@@ -1,0 +1,649 @@
+import {
+  View,
+  Text,
+  Pressable,
+  ScrollView,
+  ActivityIndicator,
+} from "react-native";
+import { useCallback, useState } from "react";
+import { router, useFocusEffect } from "expo-router";
+import { Ionicons } from "@expo/vector-icons";
+import { Avatar } from "@/components/social/SocialUi";
+import { supabase } from "@/lib/supabase";
+import { deleteAllBodyPhotos } from "@/lib/bodyPhotos";
+import { unregisterPush } from "@/lib/pushNotifications";
+import ConfirmDialog from "@/components/execute/ConfirmDialog";
+import MuscleMap, { MuscleRow } from "@/components/profile/MuscleMap";
+import StrengthLevelRow from "@/components/profile/StrengthLevelRow";
+import ChallengeMedalsCard from "@/components/profile/ChallengeMedalsCard";
+import { ChallengeMedals, fetchChallengeMedals } from "@/lib/challenges";
+import { useWeeklyGoal } from "@/lib/weeklyGoal";
+import { computeStreak } from "@/utils/streak";
+import {
+  computeRecovery,
+  getRecoveryLabel,
+  recentMuscleWork,
+} from "@/utils/recovery";
+import {
+  STRENGTH_LEVELS,
+  strengthLevelName,
+  STRENGTH_LIFTS,
+  estimateOneRepMax,
+  getStrengthLevel,
+} from "@/utils/strengthLevels";
+import { usePreferences } from "@/lib/preferences";
+import { formatHeight, formatWeight, kgToLbs, weightUnit } from "@/utils/units";
+import { TRAINED_COLORS } from "@/components/MuscleBody";
+import {
+  MuscleSets,
+  effectiveSets,
+  formatMuscleSets,
+  sumMuscleSets,
+  toIntensityLevels,
+} from "@/utils/muscleWork";
+import { exerciseLabel, getLanguage, muscleLabel, useI18n } from "@/i18n";
+
+import { getCurrentUser } from "@/lib/currentUser";
+import { clearCache } from "@/lib/cache";
+import { stopGps } from "@/lib/gpsTracker";
+import { loadActiveWorkout } from "@/lib/activeWorkout";
+import { loadActiveCardio } from "@/lib/activeCardio";
+import { dropPendingSaves } from "@/lib/pendingSaves";
+import { getMyUsername } from "@/lib/social";
+import UsernameEditModal from "@/components/social/UsernameEditModal";
+const MUSCLE_MAP_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const recoveryColors = ["#dc2626", "#f59e0b", "#a3e635", "#22c55e"];
+
+type MapMode = "trained" | "recovery";
+
+const getRecoveryIntensity = (percent: number) => {
+  if (percent >= 100) return 4;
+  if (percent >= 70) return 3;
+  if (percent >= 40) return 2;
+  return 1;
+};
+
+function StatTile({ label, value }: { label: string; value: string }) {
+  return (
+    <View className="flex-1 items-center rounded-2xl border border-neutral-800 bg-[#151515] p-4">
+      <Text
+        className="text-xl font-bold text-white"
+        style={{ fontVariant: ["tabular-nums"] }}
+      >
+        {value}
+      </Text>
+      <Text className="mt-1 text-center text-xs text-neutral-500">{label}</Text>
+    </View>
+  );
+}
+
+export default function ProfileScreen() {
+  const { t } = useI18n();
+  const [name, setName] = useState("");
+  const [medals, setMedals] = useState<ChallengeMedals | null>(null);
+  const [username, setUsername] = useState<string | null>(null);
+  const [usernameModal, setUsernameModal] = useState(false);
+  const [logoutDialogVisible, setLogoutDialogVisible] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  // Sair apaga o treino ou cardio em andamento: o aviso de sair diz isso
+  const [hasActiveDraft, setHasActiveDraft] = useState(false);
+  const [deleteDialogVisible, setDeleteDialogVisible] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteFailed, setDeleteFailed] = useState(false);
+  const [totalWorkouts, setTotalWorkouts] = useState(0);
+  const [startedAts, setStartedAts] = useState<string[]>([]);
+  const goal = useWeeklyGoal();
+  const [totalVolume, setTotalVolume] = useState(0);
+  const [setsByGroup, setSetsByGroup] = useState<Record<string, MuscleSets>>(
+    {},
+  );
+  const [bestOneRepMax, setBestOneRepMax] = useState<Record<string, number>>(
+    {},
+  );
+  const [recoveryByGroup, setRecoveryByGroup] = useState<
+    Record<string, number>
+  >({});
+  const [mapMode, setMapMode] = useState<MapMode>("recovery");
+  const [loading, setLoading] = useState(true);
+  const { profile, unitSystem } = usePreferences();
+
+  const loadProfile = async () => {
+    const user = await getCurrentUser();
+
+    if (!user) {
+      router.replace("/Login");
+      return;
+    }
+
+    setName(user.user_metadata.name ?? "");
+    // Sem rede, o username só não aparece
+    getMyUsername()
+      .then(setUsername)
+      .catch(() => {});
+
+    // Medalhas em paralelo com os treinos: o card aparece junto com o resto
+    const medalsRequest = fetchChallengeMedals(user.id);
+    const { data, error } = await supabase
+      .from("workout_sessions")
+      .select(
+        "id, started_at, session_exercises(name, muscle_group, session_sets(weight, reps, is_warmup))",
+      );
+    setMedals(await medalsRequest);
+
+    if (error) {
+      console.log("Erro ao carregar estatísticas:", error);
+      setLoading(false);
+      return;
+    }
+
+    setTotalWorkouts(data.length);
+    setStartedAts(data.map((session) => session.started_at));
+    setTotalVolume(
+      Math.round(
+        data
+          .flatMap((session) => session.session_exercises)
+          .flatMap((exercise) => exercise.session_sets)
+          // Volume inclui o aquecimento
+          .reduce((acc, set) => acc + set.weight * set.reps, 0),
+      ),
+    );
+
+    const recentWork = recentMuscleWork(
+      data.map((session) => ({
+        startedAt: session.started_at,
+        exercises: session.session_exercises.map((exercise) => ({
+          name: exercise.name,
+          muscleGroup: exercise.muscle_group,
+          sets: exercise.session_sets.filter((set) => !set.is_warmup).length,
+        })),
+      })),
+    );
+
+    setRecoveryByGroup(computeRecovery(recentWork));
+
+    const since = Date.now() - MUSCLE_MAP_DAYS * DAY_MS;
+
+    setSetsByGroup(
+      sumMuscleSets(
+        data
+          .filter((session) => new Date(session.started_at).getTime() >= since)
+          .flatMap((session) => session.session_exercises)
+          .map((exercise) => ({
+            name: exercise.name,
+            muscleGroup: exercise.muscle_group,
+            sets: exercise.session_sets.filter((set) => !set.is_warmup).length,
+          })),
+      ),
+    );
+
+    const bestByLift: Record<string, number> = {};
+    data
+      .flatMap((session) => session.session_exercises)
+      .filter((exercise) => STRENGTH_LIFTS.includes(exercise.name))
+      .forEach((exercise) => {
+        exercise.session_sets
+          .filter((set) => !set.is_warmup)
+          .forEach((set) => {
+            bestByLift[exercise.name] = Math.max(
+              bestByLift[exercise.name] ?? 0,
+              estimateOneRepMax(set.weight, set.reps),
+            );
+          });
+      });
+    setBestOneRepMax(bestByLift);
+    setLoading(false);
+  };
+
+  useFocusEffect(
+    useCallback(() => {
+      loadProfile();
+    }, []),
+  );
+
+  const deleteAccount = async () => {
+    if (deletingAccount) return;
+
+    setDeletingAccount(true);
+    setDeleteFailed(false);
+
+    // Pega o id antes: depois de apagar a conta ele some da sessão
+    const userId = (await supabase.auth.getSession()).data.session?.user.id;
+
+    // Fotos do shape ficam no Storage, que não apaga em cascata com a conta
+    if (!(await deleteAllBodyPhotos())) {
+      setDeletingAccount(false);
+      setDeleteFailed(true);
+      return;
+    }
+
+    const { error } = await supabase.rpc("delete_account");
+
+    if (error) {
+      console.log("Erro ao apagar conta:", error);
+      setDeletingAccount(false);
+      setDeleteFailed(true);
+      return;
+    }
+
+    await stopGps();
+    await clearCache();
+    if (userId) await dropPendingSaves(userId);
+    await supabase.auth.signOut({ scope: "local" });
+    setDeletingAccount(false);
+    setDeleteDialogVisible(false);
+    router.replace("/Login");
+  };
+
+  const logOut = async () => {
+    if (loggingOut) return;
+
+    setLoggingOut(true);
+    await unregisterPush();
+    // Dados guardados para uso offline não ficam no aparelho depois de sair
+    await stopGps();
+    await clearCache();
+    const { error } = await supabase.auth.signOut();
+    setLoggingOut(false);
+
+    if (error) {
+      console.log("Erro ao sair:", error);
+      return;
+    }
+
+    setLogoutDialogVisible(false);
+    router.replace("/Login");
+  };
+
+  if (loading) {
+    return (
+      <View className="flex-1 items-center justify-center bg-[#0A0A0A]">
+        <View className="mb-4 h-14 w-14 items-center justify-center rounded-full bg-green-500/10">
+          <ActivityIndicator size="small" color="#22c55e" />
+        </View>
+        <Text className="text-lg font-bold text-white">
+          {t.profile.loading}
+        </Text>
+      </View>
+    );
+  }
+
+  const trainedRanked = Object.entries(setsByGroup)
+    .filter(([, sets]) => effectiveSets(sets) > 0)
+    .sort((a, b) => effectiveSets(b[1]) - effectiveSets(a[1]));
+  const maxSets = trainedRanked[0] ? effectiveSets(trainedRanked[0][1]) : 0;
+
+  const trainedIntensity = toIntensityLevels(
+    Object.fromEntries(
+      trainedRanked.map(([group, sets]) => [group, effectiveSets(sets)]),
+    ),
+    TRAINED_COLORS.length,
+  );
+
+  const trainedRows: MuscleRow[] = trainedRanked.map(([group, sets]) => ({
+    group: muscleLabel(group),
+    detail: formatMuscleSets(sets),
+    fraction: effectiveSets(sets) / maxSets,
+    color: "#22c55e",
+  }));
+
+  const recoveryIntensity = Object.fromEntries(
+    Object.entries(recoveryByGroup).map(([group, percent]) => [
+      group,
+      getRecoveryIntensity(percent),
+    ]),
+  );
+
+  const recoveryRows: MuscleRow[] = Object.entries(recoveryByGroup)
+    .sort((a, b) => a[1] - b[1])
+    .map(([group, percent]) => ({
+      group: muscleLabel(group),
+      detail: `${getRecoveryLabel(percent)}, ${percent}%`,
+      fraction: percent / 100,
+      color: recoveryColors[getRecoveryIntensity(percent) - 1],
+    }));
+
+  return (
+    <View className="flex-1 bg-[#0A0A0A]">
+      <ScrollView
+        className="flex-1"
+        contentContainerClassName="px-5 pt-20 pb-10"
+        showsVerticalScrollIndicator={false}
+      >
+        <View className="items-center">
+          <View className="mb-4">
+            <Avatar name={username ?? name ?? "?"} size={96} />
+          </View>
+          <Text className="text-2xl font-bold text-white">
+            {name || t.profile.yourProfile}
+          </Text>
+          <Pressable
+            onPress={() => setUsernameModal(true)}
+            className="mt-1 flex-row items-center active:opacity-70"
+          >
+            <Text className="text-sm font-semibold text-green-500">
+              {username ? `@${username}` : t.social.addUsername}
+            </Text>
+            <Ionicons
+              name="pencil"
+              size={12}
+              color="#22c55e"
+              style={{ marginLeft: 6 }}
+            />
+          </Pressable>
+
+          {profile?.heightCm && profile.weightKg && profile.birthYear ?
+            <View className="mt-4 flex-row gap-2">
+              {[
+                t.profile.years(new Date().getFullYear() - profile.birthYear),
+                formatHeight(profile.heightCm, unitSystem),
+                formatWeight(profile.weightKg, unitSystem),
+              ].map((item) => (
+                <View
+                  key={item}
+                  className="rounded-full border border-neutral-800 bg-[#151515] px-3 py-1.5"
+                >
+                  <Text className="text-sm font-semibold text-neutral-300">
+                    {item}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          : <Text className="mt-4 text-sm text-neutral-500">
+              {t.profile.addDetails}
+            </Text>
+          }
+
+          <View className="mt-4 flex-row items-center gap-2">
+            <Pressable
+              onPress={() =>
+                router.push({
+                  pathname: "/Onboarding",
+                  params: { mode: "edit" },
+                })
+              }
+              className="rounded-full border border-neutral-700 px-5 py-2 active:opacity-70"
+            >
+              <Text className="text-sm font-semibold text-white">
+                {t.profile.edit}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => router.push("/Settings")}
+              accessibilityLabel={t.profile.settings.title}
+              className="flex-row items-center rounded-full border border-neutral-700 px-4 py-2 active:opacity-70"
+            >
+              <Ionicons name="settings-sharp" size={14} color="#e5e5e5" />
+              <Text className="ml-2 text-sm font-semibold text-white">
+                {t.profile.settings.title}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+
+        {medals && <ChallengeMedalsCard medals={medals} showEmptyHint />}
+
+        <View className="mt-8 flex-row gap-3">
+          <StatTile label={t.profile.workouts} value={String(totalWorkouts)} />
+          <StatTile
+            label={t.profile.bestStreak}
+            value={String(computeStreak(startedAts, goal.perWeek).best)}
+          />
+          <StatTile
+            label={t.profile.lifted(weightUnit(unitSystem))}
+            value={Math.round(
+              unitSystem === "imperial" ? kgToLbs(totalVolume) : totalVolume,
+            ).toLocaleString(getLanguage())}
+          />
+        </View>
+
+        <Pressable
+          onPress={() => router.push("/PersonalRecords")}
+          className="mt-4 flex-row items-center rounded-3xl border border-amber-500/30 bg-amber-500/10 p-5 active:opacity-80"
+        >
+          <Text className="mr-4 text-3xl">🏆</Text>
+          <View className="flex-1">
+            <Text className="text-lg font-bold text-white">
+              {t.profile.prs.title}
+            </Text>
+            <Text className="mt-0.5 text-sm text-neutral-400">
+              {t.profile.prs.subtitle}
+            </Text>
+          </View>
+          <Text className="text-2xl text-neutral-500">›</Text>
+        </Pressable>
+
+        <View className="mt-4 rounded-3xl border border-neutral-800 bg-[#151515] p-5">
+          <View className="mb-4 flex-row rounded-xl bg-[#0A0A0A] p-1">
+            {(
+              [
+                ["recovery", t.profile.map.recovery],
+                ["trained", t.profile.map.trained],
+              ] as const
+            ).map(([value, label]) => (
+              <Pressable
+                key={value}
+                onPress={() => setMapMode(value)}
+                className={
+                  mapMode === value ?
+                    "flex-1 rounded-lg bg-neutral-800 py-2"
+                  : "flex-1 rounded-lg py-2"
+                }
+              >
+                <Text
+                  className={
+                    mapMode === value ?
+                      "text-center text-sm font-semibold text-white"
+                    : "text-center text-sm font-semibold text-neutral-500"
+                  }
+                >
+                  {label}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+
+          <Text className="text-lg font-bold text-white">
+            {mapMode === "recovery" ?
+              t.profile.map.recoveryTitle
+            : t.profile.map.trainedTitle}
+          </Text>
+          <Text className="mt-1 mb-4 text-sm text-neutral-400">
+            {mapMode === "recovery" ?
+              t.profile.map.recoveryHint
+            : t.profile.map.trainedHint(MUSCLE_MAP_DAYS)}
+          </Text>
+
+          {mapMode === "recovery" ?
+            <MuscleMap
+              intensityByGroup={recoveryIntensity}
+              colors={recoveryColors}
+              legend={{
+                low: t.profile.map.fatigued,
+                high: t.profile.map.ready,
+              }}
+              rows={recoveryRows}
+              emptyText=""
+            />
+          : <MuscleMap
+              intensityByGroup={trainedIntensity}
+              colors={TRAINED_COLORS}
+              legend={{ low: t.profile.map.less, high: t.profile.map.more }}
+              rows={trainedRows}
+              emptyText={t.profile.map.trainedEmpty}
+            />
+          }
+        </View>
+
+        <View className="mt-4 rounded-3xl border border-neutral-800 bg-[#151515] p-5">
+          <Text className="text-lg font-bold text-white">
+            {t.profile.strength.title}
+          </Text>
+          <Text className="mt-1 mb-4 text-sm text-neutral-400">
+            {t.profile.strength.subtitle}
+          </Text>
+
+          {!profile?.weightKg || !profile.sex ?
+            <Pressable
+              onPress={() =>
+                router.push({
+                  pathname: "/Onboarding",
+                  params: { mode: "edit" },
+                })
+              }
+              className="rounded-2xl border border-dashed border-neutral-700 p-4 active:opacity-70"
+            >
+              <Text className="text-center text-sm text-neutral-400">
+                {t.profile.strength.needProfile}
+              </Text>
+            </Pressable>
+          : (
+            STRENGTH_LIFTS.filter((lift) => bestOneRepMax[lift] > 0).length ===
+            0
+          ) ?
+            <Text className="text-sm text-neutral-500">
+              {t.profile.strength.logLift(
+                STRENGTH_LIFTS.map(exerciseLabel).join(", "),
+              )}
+            </Text>
+          : <View className="gap-3">
+              {STRENGTH_LIFTS.filter((lift) => bestOneRepMax[lift] > 0).map(
+                (lift) => {
+                  const result = getStrengthLevel(
+                    lift,
+                    bestOneRepMax[lift],
+                    profile.weightKg!,
+                    profile.sex!,
+                  );
+                  if (!result) return null;
+
+                  return (
+                    <StrengthLevelRow
+                      key={lift}
+                      lift={lift}
+                      result={result}
+                      unitSystem={unitSystem}
+                    />
+                  );
+                },
+              )}
+            </View>
+          }
+
+          <View className="mt-5 flex-row flex-wrap gap-x-3 gap-y-1">
+            {STRENGTH_LEVELS.map((level, index) => (
+              <View key={level.name} className="flex-row items-center gap-1.5">
+                <View
+                  className="h-2 w-2 rounded-full"
+                  style={{ backgroundColor: level.color }}
+                />
+                <Text className="text-xs text-neutral-500">
+                  {strengthLevelName(index)}
+                </Text>
+              </View>
+            ))}
+          </View>
+          <Text className="mt-3 text-xs text-neutral-600">
+            {t.profile.strength.disclaimer}
+          </Text>
+        </View>
+
+        <Pressable
+          onPress={() => router.navigate("/Progress")}
+          className="mt-4 flex-row items-center rounded-3xl border border-neutral-800 bg-[#151515] p-5 active:opacity-80"
+        >
+          <Text className="mr-4 text-3xl">📏</Text>
+          <View className="flex-1">
+            <Text className="text-lg font-bold text-white">
+              {t.profile.measurements.title}
+            </Text>
+            <Text className="mt-0.5 text-sm text-neutral-400">
+              {t.profile.measurements.subtitle}
+            </Text>
+          </View>
+          <Text className="text-2xl text-neutral-500">›</Text>
+        </Pressable>
+        <Pressable
+          onPress={async () => {
+            const [workout, cardio] = await Promise.all([
+              loadActiveWorkout(),
+              loadActiveCardio(),
+            ]);
+            setHasActiveDraft(workout !== null || cardio !== null);
+            setLogoutDialogVisible(true);
+          }}
+          className="mt-10 rounded-2xl border border-neutral-800 bg-[#151515] py-4 active:opacity-70"
+        >
+          <Text className="text-center text-base font-bold text-red-500">
+            {t.profile.logout.button}
+          </Text>
+        </Pressable>
+
+        <Pressable
+          onPress={() => setDeleteDialogVisible(true)}
+          className="mt-6 py-2 active:opacity-70"
+        >
+          <Text className="text-center text-sm font-semibold text-red-500/80">
+            {t.profile.deleteAccount.button}
+          </Text>
+        </Pressable>
+      </ScrollView>
+
+      <ConfirmDialog
+        visible={deleteDialogVisible}
+        title={
+          deleteFailed ?
+            t.profile.deleteAccount.failedTitle
+          : t.profile.deleteAccount.title
+        }
+        message={
+          deleteFailed ?
+            t.common.connectionError
+          : t.profile.deleteAccount.message
+        }
+        confirmLabel={
+          deletingAccount ? t.common.deleting
+          : deleteFailed ?
+            t.common.tryAgain
+          : t.profile.deleteAccount.button
+        }
+        cancelLabel={t.profile.deleteAccount.keep}
+        destructive
+        onConfirm={deleteAccount}
+        onCancel={() => {
+          if (deletingAccount) return;
+          setDeleteFailed(false);
+          setDeleteDialogVisible(false);
+        }}
+      />
+
+      <ConfirmDialog
+        visible={logoutDialogVisible}
+        title={t.profile.logout.title}
+        message={
+          hasActiveDraft
+            ? t.profile.logout.messageActive
+            : t.profile.logout.message
+        }
+        confirmLabel={
+          loggingOut ? t.profile.logout.loggingOut : t.profile.logout.button
+        }
+        cancelLabel={t.common.cancel}
+        destructive
+        onConfirm={logOut}
+        onCancel={() => {
+          if (loggingOut) return;
+          setLogoutDialogVisible(false);
+        }}
+      />
+
+      <UsernameEditModal
+        visible={usernameModal}
+        current={username}
+        onSaved={setUsername}
+        onClose={() => setUsernameModal(false)}
+      />
+    </View>
+  );
+}
